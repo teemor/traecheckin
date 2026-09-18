@@ -17,6 +17,24 @@ WorkBuddy 签到接口 → 先查状态 → 未签到才领取
 
 ---
 
+## 零、当前状态（2026-09-18 核对）
+
+| 项 | 状态 |
+| --- | --- |
+| 代码上云 | ✅ 已于 2026-09-16 14:30 推送（`wb/` + `.github/workflows/wb-checkin.yml`） |
+| 定时调度 | ✅ 正常在跑（每天 4 档，Actions 页可见运行记录） |
+| 凭证 Secret | ❌ **未配置** —— 这是 2026-09-16 起 6 次运行全部失败的唯一原因 |
+| 签到结果 | ⏳ 待配置 `WB_AUTH` 后自动生效 |
+
+失败签名（可用于自查）：运行 4~11 秒即 `exit code 1`，注解只有一条
+「Process completed with exit code 1」而没有任何 `::notice::[账号 1] 凭证=…` 注解
+→ 说明脚本在「读取环境变量」阶段就退出了，即 Secret 没配或名字拼错（大小写敏感）。
+
+> 2026-09-18 已在 Windows 本机用真实 accessToken 跑通该脚本：
+> `已签到=True 连续=3 累计=300`，`exit 0`。因此只要补上 Secret 即可闭环。
+
+---
+
 ## 一、部署（一次性，约 5 分钟）
 
 ### 1. 代码上云（已完成）
@@ -24,14 +42,23 @@ WorkBuddy 签到接口 → 先查状态 → 未签到才领取
 代码已推送到 `git@github.com:teemor/traecheckin.git` 的 `wb/` 目录，
 工作流是 `.github/workflows/wb-checkin.yml`，推送时会自动触发一次验证运行。
 
-### 2. 抓取登录凭证（Cookie）
+### 2. 抓取凭证（推荐用 accessToken）
+
+**本仓库的云端脚本已确认：只需一个 accessToken 即可直连签到成功**（2026-09-18 本机实测通过）。
+
+#### 2A. 推荐：accessToken（本机已自动抓取）
+
+WorkBuddy 桌面客户端的 `accessToken`（JWT 形态，约 60 天有效）：
+本机路径 `C:\Users\1\WorkBuddy\automation-2026-09-16-13-40-08\wb-checkin\wb_auth.json` 里的
+`access_token` 字段；桌面 `wb_cloud_checkin.bat` 可自动重抓。
+
+#### 2B. 备选：浏览器 Cookie
 
 1. 打开 WorkBuddy 客户端，确认已登录
 2. `Ctrl + Shift + I` 打开开发者工具 → Network 面板 → Filter 填 `billing`
 3. 刷新一下账号 / 积分面板，点中任意一条 `billing` 请求
 4. 在 **Request Headers** 里找到 `Cookie` 这一行，复制**整行值**
    （形如 `a=1; b=2; c=3`，不要只复制单个值）
-5. 若服务端走的是 `Authorization` 头，同样复制该行值
 
 ### 3. 配到 GitHub Secrets
 
@@ -39,10 +66,12 @@ WorkBuddy 签到接口 → 先查状态 → 未签到才领取
 
 | Secret 名 | 必填 | 说明 |
 | --- | --- | --- |
-| `WB_COOKIE` | 是（或 `WB_AUTH`） | 整串 Cookie |
-| `WB_AUTH` | 否 | Authorization 头值，缺失时脚本自动补 `Bearer ` 前缀 |
+| `WB_AUTH` | **推荐（二选一）** | accessToken，缺失时脚本自动补 `Bearer ` 前缀 |
+| `WB_COOKIE` | 二选一 | 整串 Cookie |
 | `WB_COOKIE_2` / `WB_AUTH_2` | 否 | 第 2 个账号，依次可加 `_3`、`_4`… |
 | `FEISHU_WEBHOOK` | 否 | 签到结果推送到飞书群机器人 |
+
+> 只配 `WB_AUTH` 一个就够，脚本会自己解析 JWT 并在注解里显示剩余有效天数。
 
 ### 4. 验证
 

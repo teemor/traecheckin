@@ -20,8 +20,10 @@
  幂等：先查服务端状态再决定要不要领，本机与云端同时开也不会重复领取。
 
  环境变量（GitHub 仓库 Settings > Secrets and variables > Actions）：
-   WB_COOKIE      （必填其一）整串 Cookie，如 "a=1; b=2; ..."
-   WB_AUTH        （选填）Authorization 头值，缺失时自动补 Bearer 前缀
+   WB_AUTH        （推荐，与 WB_COOKIE 二选一）客户端 accessToken，
+                   JWT 形态，有效期约 60 天；缺失时自动补 Bearer 前缀。
+                   实测：只配它即可直连签到成功（无需 X-User-Id 等头）。
+   WB_COOKIE      （与 WB_AUTH 二选一）整串 Cookie，如 "a=1; b=2; ..."
    WB_COOKIE_2..N （选填）第 N 个账号，缺失即停止读取更多账号
    WB_AUTH_2..N   （选填）对应账号的 Authorization
    FEISHU_WEBHOOK （选填）签到结果推送到飞书群
@@ -33,6 +35,7 @@
 =============================================================================
 """
 
+import base64
 import datetime
 import json
 import os
@@ -92,6 +95,23 @@ def annotate(level: str, message: str) -> None:
     """输出 GitHub Actions 注解：无需令牌也能在运行结果页直接看到关键信息。"""
     safe = " ".join(str(message).split())
     print(f"::{level}::{safe}")
+
+
+def jwt_days_left(auth: str):
+    """凭证是 JWT 时解析 exp 返回剩余天数，否则返回 None。只读 payload，不打印原文。"""
+    raw = (auth or "").strip()
+    if raw.lower().startswith("bearer "):
+        raw = raw[7:].strip()
+    parts = raw.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        seg = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(seg).decode("utf-8"))
+        exp = int(payload.get("exp"))
+    except Exception:
+        return None
+    return int((exp - time.time()) // 86400)
 
 
 def beijing_now_str() -> str:
@@ -240,6 +260,17 @@ def run_account(index: int, cookie: str, auth: str) -> tuple[bool, str]:
     print(f"[{name}] 凭证 cookie={fp(cookie) or '未配置'} auth={fp(auth) or '未配置'}")
     annotate("notice", f"[{name}] 凭证 cookie={fp(cookie) or '未配置'} auth={fp(auth) or '未配置'}")
 
+    # 凭证剩余有效期（JWT 才可解析）—— 提前告警，避免某天悄悄变红
+    days = jwt_days_left(auth)
+    if days is not None:
+        print(f"[{name}] 凭证（JWT）剩余有效期：约 {days} 天")
+        annotate("notice", f"[{name}] 凭证剩余有效期：约 {days} 天")
+        if days < 0:
+            raise RuntimeError("凭证（JWT）已过期，请重新抓取并更新 Secret WB_AUTH")
+        if days <= 14:
+            annotate("warning",
+                     f"[{name}] 凭证将在 {days} 天后过期，请尽快重新抓取并更新 Secret WB_AUTH")
+
     headers = headers_for(cookie, auth)
 
     # --- 步骤 1：查询今日签到状态 ---
@@ -315,6 +346,10 @@ def main() -> int:
     if not accounts:
         print("错误：缺少环境变量 WB_COOKIE（或 WB_AUTH）")
         print("请在仓库 Settings > Secrets and variables > Actions 中配置后重跑")
+        annotate("error",
+                 "缺少 Secret：本仓库尚未配置 WB_AUTH / WB_COOKIE，签到无法执行。"
+                 "请到 Settings → Secrets and variables → Actions 新建 Secret「WB_AUTH」，"
+                 "值为 WorkBuddy 客户端抓到的 accessToken，然后重跑本工作流")
         return 1
 
     webhook = os.environ.get("FEISHU_WEBHOOK", "").strip()
