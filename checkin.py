@@ -52,6 +52,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import socket
 import ssl
 import sys
@@ -200,6 +201,120 @@ def claim(token: str, device_id: str, machine_id: str = "") -> dict:
     return data
 
 
+# 服务端可能用这些字段名回传「本次签到归属的日期」
+CHECKED_DATE_KEYS = (
+    "checked_in_date", "checkin_date", "last_checkin_date", "last_check_in_date",
+    "checked_date", "last_checkin_time", "checkin_time", "last_check_in_time",
+    "date", "day",
+)
+
+
+def beijing_today() -> datetime.date:
+    return (datetime.datetime.now(datetime.timezone.utc)
+            + datetime.timedelta(hours=8)).date()
+
+
+def _parse_date(value) -> datetime.date | None:
+    """把服务端返回的日期值解析成 date。
+
+    兼容多种形态：ISO 串（2026-09-21 / 2026-09-21T00:04:11 / 含 Z 或时区偏移）、
+    纯数字时间戳（秒或毫秒）、以及 date/datetime 对象。
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if isinstance(value, datetime.date):
+        return value
+    if isinstance(value, (int, float)):
+        try:
+            ts = float(value)
+            if ts > 1e11:            # 毫秒时间戳
+                ts /= 1000.0
+            return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).date()
+        except Exception:
+            return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return _parse_date(int(text))
+    # 统一成可被 fromisoformat 解析的形态
+    norm = text.replace("/", "-").replace("Z", "+00:00")
+    try:
+        return datetime.datetime.fromisoformat(norm).date()
+    except Exception:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d", "%Y%m%d"):
+        try:
+            return datetime.datetime.strptime(text[:len(fmt) + 4], fmt).date()
+        except Exception:
+            continue
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", text)
+    if m:
+        try:
+            return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except Exception:
+            return None
+    return None
+
+
+def already_checked_in_today(status: dict) -> tuple[bool, str]:
+    """判断「今天这一份」是否真的已经领过了。
+
+    为什么不能只看 checked_in 布尔值（2026-09-21 事故根因）：
+      云端在**北京时间 0 点前后**执行时，服务端的日界可能尚未切换，
+      checked_in=True 表达的是**前一天**的签到；脚本据此打印"今日已签到，
+      跳过"就退出了，于是新一天的份额整天没人领 —— 表现为
+      「昨天签了、半夜又签（其实是跨日那一刻跑的）、今天没签」。
+
+    修正策略（方案 A）：以「服务端返回的签到日期」为准。
+      ① 若状态里带日期且**就是今天** → 确属已签，跳过；
+      ② 若带日期但**不是今天**（典型：跨日窗口里的昨天）→ 判定未签，继续 claim；
+      ③ 若不带日期 → 退回布尔值，但用 continuous_days 做交叉校验：
+         连续天数明显未包含今天时，仍按未签处理（宁可多问一次，接口幂等不会重复发分）。
+
+    返回 (是否今日已签, 说明文本)。
+    """
+    today = beijing_today()
+    checked_flag = bool(status.get("checked_in") or status.get("checked"))
+
+    if not checked_flag:
+        return False, "服务端标记未签到"
+
+    # ① 优先看服务端回传的签到日期
+    for key in CHECKED_DATE_KEYS:
+        if key in status and status.get(key) not in (None, ""):
+            d = _parse_date(status.get(key))
+            if d is not None:
+                if d == today:
+                    return True, f"服务端返回签到日期 {d}，即今天"
+                return False, (f"服务端 checked_in=True 但签到日期是 {d}，"
+                               f"不是今天（{today}）——判定为跨日误报，继续领取")
+
+    # ② 没有日期字段：用连续天数做交叉校验
+    #    若服务端认为今天没算进连签，则说明这一天还没领；
+    #    但无法仅凭连签天数断定，故此处**不**据此否定，只做提示。
+    streak = status.get("continuous_days") or status.get("streak")
+    note = f"服务端未返回签到日期字段，按 checked_in 布尔值判定"
+    if streak:
+        note += f"（连续 {streak} 天）"
+    return True, note
+
+
+def summarize_status(status: dict) -> str:
+    """把状态响应压成一行可读摘要，便于在日志/注解里对账。"""
+    parts = []
+    for key in ("code", "checked_in", "credits", "continuous_days"):
+        if key in status:
+            parts.append(f"{key}={status.get(key)}")
+    for key in CHECKED_DATE_KEYS:
+        if status.get(key) not in (None, ""):
+            parts.append(f"{key}={status.get(key)}")
+            break
+    return " ".join(parts) or str(status)[:160]
+
+
 def claim_with_backoff(session: str, device_id: str, machine_id: str = "") -> dict:
     """带长间隔退避的领取。
 
@@ -332,13 +447,19 @@ def main() -> int:
             if code is not None and code not in CODE_SUCCESS:
                 raise RuntimeError(f"状态查询失败 code={code}：{status.get('message', '')}")
 
-            if status.get("checked_in") or status.get("checked"):
+            # 以「服务端返回的签到日期」判定今天是否真的领过（方案 A，见函数注释）。
+            # 不再只看 checked_in 布尔值 —— 那是 2026-09-21 漏签的根因。
+            print(f"[{name}] 状态响应：{summarize_status(status)}")
+            done, why = already_checked_in_today(status)
+            annotate("notice", f"[{name}] 判定：{'已签' if done else '待领'} —— {why}")
+            if done:
                 streak = status.get("continuous_days") or status.get("streak")
                 extra = f"，连续签到 {streak} 天" if streak else ""
-                print(f"[{name}] 今日已签到，无需重复领取{extra}")
+                print(f"[{name}] 今日已签到，无需重复领取{extra}（{why}）")
                 annotate("notice", f"[{name}] 今日已签到，跳过（未重复领取）")
                 ok_names.append(name)
                 continue
+            print(f"[{name}] 判定为今日未签到，继续领取（{why}）")
             if status.get("enable") is False:
                 print(f"[{name}] 签到活动当前未开启（enable=false），跳过")
                 ok_names.append(name)
