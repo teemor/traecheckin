@@ -43,7 +43,7 @@
    即走 claim 分支成功（11 秒）。此前 6 次全 9074 的真正原因是**设备号填错**
    （填了脚本自造号），而不是机房 IP —— 「IP 限流」的旧结论已作废。
 
- 退出码：0 = 全部成功；1 = 有账号失败（Actions 会标红）
+ 退出码：0 = 全部成功（含「今日已签到」幂等跳过）；1 = 有账号失败（Actions 会标红）
 =============================================================================
 """
 
@@ -77,6 +77,9 @@ PATH_CLAIM = "/trae/api/v2/ug/checkin_credits/claim"
 CODE_AUTH_INVALID = {1001, 401, 10001, 10002}
 CODE_SUCCESS = {0, 200}
 CODE_BUSY = {9074, 429}
+# claim 返回 8095「当前设备今日已签到，请明日再来哦~」：
+# 状态查询偶发返回未签到，但服务端按设备指纹判定今天已领过，属于幂等成功。
+CODE_ALREADY_CLAIMED = {8095}
 
 HTTP_TIMEOUT = 30
 BUSY_RETRIES = 3           # 换取 JWT / 查状态的重试次数（轻量接口）
@@ -199,6 +202,19 @@ def claim(token: str, device_id: str, machine_id: str = "") -> dict:
     if not data:
         raise RuntimeError(f"签到无有效响应：{raw[:160]}")
     return data
+
+
+def is_already_claimed_result(result: dict) -> bool:
+    """识别 claim 返回「今日已签到」的幂等结果（如 code=8095）。
+
+    状态接口与领取接口偶发口径不一致：status 显示未签到，claim 却按设备指纹
+    返回「当前设备今日已签到」。此时积分已领，必须按成功跳过处理，不能让
+    Actions 标红。仅凭 code 可能误吞其他业务错误，故同时校验文案。
+    """
+    if result.get("code") not in CODE_ALREADY_CLAIMED:
+        return False
+    msg = str(result.get("message") or result.get("msg") or "")
+    return any(k in msg for k in ("今日已签到", "已签到", "明日再来"))
 
 
 # 服务端可能用这些字段名回传「本次签到归属的日期」
@@ -473,6 +489,12 @@ def main() -> int:
             rcode = result.get("code")
             if rcode in CODE_AUTH_INVALID:
                 raise RuntimeError(f"签到被拒：会话失效（code={rcode}）")
+            if is_already_claimed_result(result):
+                print(f"[{name}] 今日已签到（领取接口按设备指纹判定），跳过（未重复领取）"
+                      f"（code={rcode}：{result.get('message', '')}）")
+                annotate("notice", f"[{name}] 今日已签到，跳过（领取接口确认，未重复领取）")
+                ok_names.append(name)
+                continue
             if rcode is not None and rcode not in CODE_SUCCESS:
                 raise RuntimeError(f"签到失败 code={rcode}：{result.get('message', '')}")
 
